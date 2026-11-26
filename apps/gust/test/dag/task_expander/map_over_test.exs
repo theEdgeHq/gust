@@ -67,6 +67,32 @@ defmodule Gust.DAG.TaskExpander.MapOverTest do
       refute_receive {:create_task, "insert_models", 0}
     end
 
+    test "rolls back a partial expansion and can retry it", %{run: run} do
+      params = %{"original" => true}
+      task = task_fixture(%{run_id: run.id, name: "insert_models", params: params})
+      task_id = task.id
+      items = ["first", "second", "third"]
+
+      create_task = fn name, map_index ->
+        task_fixture(%{run_id: run.id, name: name, map_index: map_index})
+      end
+
+      assert_raise RuntimeError, "interrupted expansion", fn ->
+        MapOver.expand_over(items, task, run.id, fn
+          _name, 2 -> raise "interrupted expansion"
+          name, map_index -> create_task.(name, map_index)
+        end)
+      end
+
+      assert [%Flows.Task{id: ^task_id, map_index: nil, params: ^params}] =
+               Flows.get_tasks_by_name(task.name, run.id)
+
+      assert length(MapOver.expand_over(items, task, run.id, create_task)) == 3
+
+      assert Enum.map(Flows.get_tasks_by_name(task.name, run.id), &{&1.map_index, &1.params}) ==
+               [{0, %{"item" => "first"}}, {1, %{"item" => "second"}}, {2, %{"item" => "third"}}]
+    end
+
     test "wraps scalar mapped params in an item map", %{run: run} do
       task = task_fixture(%{run_id: run.id, name: "insert_models"})
       first_params = %{"item" => "first"}

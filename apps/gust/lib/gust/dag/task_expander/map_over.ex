@@ -3,24 +3,31 @@ defmodule Gust.DAG.TaskExpander.MapOver do
   @behaviour Gust.DAG.TaskExpander
 
   alias Gust.Flows
+  alias Gust.Repo
 
   @impl true
   def expand_over([], _task, _run_id, _create_fn), do: []
 
   @impl true
   def expand_over([item | items], task, _run_id, create_fn) do
-    head = normalize_params(item)
-    {:ok, head_task} = Flows.update_task_mapping(task, 0, head)
+    {:ok, tasks} =
+      Repo.transaction(fn ->
+        head = normalize_params(item)
+        {:ok, head_task} = Flows.update_task_mapping(task, 0, head)
 
-    rest_task =
-      Enum.with_index(items, fn item, map_index ->
-        params = normalize_params(item)
-        task_clone = create_fn.(task.name, map_index + 1)
-        {:ok, task_clone} = Flows.update_task_mapping(task_clone, map_index + 1, params)
-        {:ok, {task_clone, params}}
+        remaining_tasks =
+          Enum.with_index(items, fn item, index ->
+            map_index = index + 1
+            params = normalize_params(item)
+            task_clone = create_fn.(task.name, map_index)
+            {:ok, task_clone} = Flows.update_task_mapping(task_clone, map_index, params)
+            {:ok, {task_clone, params}}
+          end)
+
+        [{:ok, {head_task, head}} | remaining_tasks]
       end)
 
-    [{:ok, {head_task, head}}] ++ rest_task
+    tasks
   end
 
   @impl true
