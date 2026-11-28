@@ -73,38 +73,40 @@ defmodule Gust.DAG.Runner.TaskPager do
 
     %{
       pager
-      | groups: Map.put(pager.groups, name, group(active, pending, size)),
+      | groups:
+          Map.put(pager.groups, name, %{
+            active: MapSet.new(active),
+            pending: pending,
+            size: size,
+            scheduling: MappedTasks.scheduling()
+          }),
         task_groups: Enum.reduce(ids, pager.task_groups, &Map.put(&2, &1, name)),
         queued: Enum.into(pending, pager.queued)
     }
   end
 
   defp release(pager, name, group, task_id) do
-    active = MapSet.delete(group.active, task_id)
+    group = %{group | active: MapSet.delete(group.active, task_id)}
 
-    if MapSet.size(active) == 0 do
-      next_page(pager, name, group)
+    available = group.size - MapSet.size(group.active)
+
+    capacity =
+      if group.scheduling == :rolling or available == group.size, do: available, else: 0
+
+    {started, pending, queued} = take_queued(group.pending, pager.queued, capacity, [])
+    group = %{group | active: Enum.into(started, group.active), pending: pending}
+
+    {%{pager | groups: Map.put(pager.groups, name, group), queued: queued}, started}
+  end
+
+  defp take_queued(pending, queued, 0, started), do: {Enum.reverse(started), pending, queued}
+  defp take_queued([], queued, _capacity, started), do: {Enum.reverse(started), [], queued}
+
+  defp take_queued([id | pending], queued, capacity, started) do
+    if MapSet.member?(queued, id) do
+      take_queued(pending, MapSet.delete(queued, id), capacity - 1, [id | started])
     else
-      {put_in(pager.groups[name], %{group | active: active}), []}
+      take_queued(pending, queued, capacity, started)
     end
-  end
-
-  defp next_page(pager, name, group) do
-    {page, pending} =
-      group.pending
-      |> Enum.filter(&queued?(pager, &1))
-      |> Enum.split(group.size)
-
-    pager = %{
-      pager
-      | groups: Map.put(pager.groups, name, group(page, pending, group.size)),
-        queued: MapSet.difference(pager.queued, MapSet.new(page))
-    }
-
-    {pager, page}
-  end
-
-  defp group(active, pending, size) do
-    %{active: MapSet.new(active), pending: pending, size: size}
   end
 end

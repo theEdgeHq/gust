@@ -58,6 +58,21 @@ defmodule Gust.DAG.Runner.TaskPagerTest do
     assert {^pager, []} = TaskPager.settle(pager, 999)
   end
 
+  test "rolling scheduling refills one slot at a time and skips cancelled entries" do
+    Application.put_env(:gust, :mapped_tasks, max_parallel: 2, scheduling: :rolling)
+    {pager, _startable} = TaskPager.new(mapped_stage(6))
+    pager = TaskPager.drop(pager, 2)
+
+    assert {pager, [3]} = TaskPager.settle(pager, 1)
+    assert {:queued, pager} = TaskPager.admit(pager, task(2, "mapped", 2))
+    assert {pager, [2]} = TaskPager.settle(pager, 3)
+    assert {^pager, []} = TaskPager.settle(pager, 3)
+    assert {pager, [4]} = TaskPager.settle(pager, 0)
+    assert {pager, [5]} = TaskPager.settle(pager, 2)
+    assert {pager, []} = TaskPager.settle(pager, 5)
+    assert {_pager, []} = TaskPager.settle(pager, 4)
+  end
+
   test "does not start dropped tasks" do
     {pager, _startable} = TaskPager.new(mapped_stage(5))
 
