@@ -4,8 +4,12 @@ defmodule Gust.DAG.MappedTasks do
   require Logger
 
   def validate!(config \\ config()) do
-    config = Keyword.validate!(config, [:max_parallel])
+    config = Keyword.validate!(config, [:max_parallel, scheduling: :paged])
     max_parallel = config[:max_parallel]
+
+    unless config[:scheduling] in [:paged, :rolling] do
+      raise ArgumentError, ":scheduling must be :paged or :rolling"
+    end
 
     cond do
       is_nil(max_parallel) ->
@@ -28,6 +32,8 @@ defmodule Gust.DAG.MappedTasks do
 
     if max_parallel && count > max_parallel, do: max_parallel
   end
+
+  def scheduling, do: Keyword.get(config(), :scheduling, :paged)
 
   defp config, do: Application.get_env(:gust, :mapped_tasks, [])
 end

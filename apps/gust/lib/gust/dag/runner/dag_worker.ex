@@ -140,7 +140,7 @@ defmodule Gust.DAG.Runner.DAGWorker do
       {:continue, coord} ->
         TaskExecution.finish(task, status)
         TaskExecution.maybe_report_error(task, status, result, dag_def.name)
-        {:noreply, start_next_page(%{state | coord: coord}, task.id)}
+        {:noreply, start_queued_tasks(%{state | coord: coord}, task.id)}
 
       {:reschedule, coord, task, time} ->
         task = TaskExecution.schedule_retry(task, time)
@@ -235,7 +235,7 @@ defmodule Gust.DAG.Runner.DAGWorker do
     end
   end
 
-  defp start_next_page(%State{pager: pager} = state, settled_task_id) do
+  defp start_queued_tasks(%State{pager: pager} = state, settled_task_id) do
     {pager, task_ids} = TaskPager.settle(pager, settled_task_id)
 
     Enum.reduce(task_ids, %{state | pager: pager}, fn task_id, state ->
