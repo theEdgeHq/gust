@@ -78,6 +78,19 @@ dedicated Postgrex connection to a transaction-pooled URL does not bypass
 PgBouncer or make session locks safe. Gust does not detect the pooler's mode;
 without this override it continues to use the repo's connection settings.
 
+## Mapped Task Scheduling
+
+Set a concurrency limit per mapped task group. Enable rolling scheduling to
+start the next queued instance as soon as a slot becomes free.
+
+```elixir
+config :gust, :mapped_tasks, max_parallel: 25, scheduling: :rolling
+```
+
+The default `:paged` scheduling waits for the current page to finish before
+starting the next. In either mode, an automatic retry holds its slot until it
+finishes. Gust reads these settings when it starts a mapped task stage.
+
 ## DAG Adapters
 
 Gust parses and runs DAGs through language adapters registered under
