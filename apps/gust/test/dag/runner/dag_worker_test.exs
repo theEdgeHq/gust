@@ -828,6 +828,33 @@ defmodule Gust.DAG.Runner.DAGWorkerTest do
       assert Flows.get_run!(run.id).status == :succeeded
     end
 
+    test "rolling scheduling refills a free slot while a sibling is retrying", %{run: run} do
+      replace_env(:mapped_tasks, max_parallel: 2, scheduling: :rolling)
+      dag_def = mapped_definition(run, ["a", "b", "c"])
+      expect_task_starts(4)
+
+      expect(Gust.DAGTaskDelayerMock, :calc_delay, fn 1 -> 0 end)
+      expect(Gust.RuntimeAdapterMock, :teardown, fn ^dag_def, _runtime_id -> :ok end)
+
+      runner = start_runner(run, dag_def)
+      ref = Process.monitor(runner)
+
+      assert_receive {:task_started, %Flows.Task{map_index: 0} = first, ^runner}
+      assert_receive {:task_started, %Flows.Task{map_index: 1} = second, ^runner}
+      send(runner, {:task_result, RuntimeError.exception("temporary"), first.id, :error})
+
+      assert_receive {:task_started, %Flows.Task{map_index: 0, attempt: 2}, ^runner}
+      refute_receive {:task_started, %Flows.Task{map_index: 2}, ^runner}, 100
+
+      send(runner, {:task_result, %{}, second.id, :ok})
+      assert_receive {:task_started, %Flows.Task{map_index: 2} = third, ^runner}
+
+      send(runner, {:task_result, %{}, third.id, :ok})
+      send(runner, {:task_result, %{}, first.id, :ok})
+      assert_receive {:DOWN, ^ref, :process, ^runner, :normal}
+      assert Flows.get_run!(run.id).status == :succeeded
+    end
+
     test "a retrying instance holds its page open", %{run: run} do
       replace_env(:mapped_tasks, max_parallel: 1)
       dag_def = mapped_definition(run, ["a", "b"])
