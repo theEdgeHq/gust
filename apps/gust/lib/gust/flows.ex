@@ -569,6 +569,39 @@ defmodule Gust.Flows do
     |> Repo.update()
   end
 
+  @doc "Updates a run only while its worker owns the claim, and returns the committed row."
+  def update_claimed_run_status(%Run{id: id, claim_token: token}, status) when is_binary(token) do
+    now = DateTime.utc_now() |> DateTime.truncate(:second)
+    query = from run in active_claim(id, token), select: run
+
+    case Repo.update_all(query, [set: [status: status, updated_at: now]],
+           telemetry_options: [gust_claim: {:run_status, status}]
+         ) do
+      {1, [run]} -> {:ok, run}
+      {0, []} -> {:error, :stale_claim}
+    end
+  end
+
+  @doc "Runs short writes in Gust.Repo while the run claim is held."
+  def with_run_claim(id, token, fun) when is_binary(token) and is_function(fun, 0) do
+    Repo.transaction(fn ->
+      query = from run in active_claim(id, token), select: run.id, lock: "FOR UPDATE"
+
+      if Repo.one(query) == id, do: fun.(), else: Repo.rollback(:stale_claim)
+    end)
+  end
+
+  @doc false
+  def current_run_claim?(id, token) when is_binary(token) do
+    query = from run in active_claim(id, token), lock: "FOR UPDATE"
+    Repo.exists?(query, telemetry_options: [gust_claim: :task_entry])
+  end
+
+  defp active_claim(id, token) do
+    from run in Run,
+      where: run.id == ^id and run.claim_token == ^token and run.status in [:starting, :running]
+  end
+
   @doc """
   Updates the status of multiple runs in one database statement.
   """

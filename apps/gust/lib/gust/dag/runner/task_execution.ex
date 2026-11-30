@@ -14,9 +14,15 @@ defmodule Gust.DAG.Runner.TaskExecution do
   alias Gust.Flows
   alias Gust.PubSub
 
-  def start(task, dag_def, owner_pid) do
-    task = TaskWaiter.clear_wait(task)
+  def start(task, dag_def, owner_pid, claim_token \\ nil) do
     task_opts = Map.fetch!(dag_def.tasks, task.name)
+
+    {task, task_opts} =
+      if claim_token do
+        {task, Map.put(task_opts, :run_claim_token, claim_token)}
+      else
+        {TaskWaiter.clear_wait(task), task_opts}
+      end
 
     case TaskRunnerSupervisor.start_child(task, dag_def, owner_pid, task_opts) do
       {:ok, _pid} -> {:ok, Flows.get_task!(task.id)}
@@ -63,26 +69,24 @@ defmodule Gust.DAG.Runner.TaskExecution do
 
   def maybe_report_error(_task, _status, _error, _dag_name), do: :ok
 
-  def schedule_retry(task, delay) do
+  def schedule_retry(task, delay, notify? \\ true) do
     retry_at = DateTime.add(DateTime.utc_now(), delay, :millisecond)
 
     {:ok, task} = Flows.schedule_task_retry(task, retry_at)
 
-    {:ok, %Flows.Task{run_id: run_id, status: task_status, id: task_id} = task} =
-      Flows.update_task_attempt(task, task.attempt + 1)
-
-    PubSub.broadcast_run_status(run_id, task_status, task_id)
+    {:ok, task} = Flows.update_task_attempt(task, task.attempt + 1)
+    if notify?, do: broadcast_status(task)
     task
   end
 
-  def finish(task, status) do
+  def finish(task, status, notify? \\ true) do
     case status do
-      :ok -> update_status!(task, :succeeded)
-      :error -> update_status!(task, :failed)
-      :non_recoverable_error -> update_status!(task, :failed)
-      :upstream_failed -> update_status!(task, :upstream_failed)
-      :skipped -> update_status!(task, :skipped)
-      :cancelled -> update_status!(task, :failed)
+      :ok -> update_status!(task, :succeeded, notify?)
+      :error -> update_status!(task, :failed, notify?)
+      :non_recoverable_error -> update_status!(task, :failed, notify?)
+      :upstream_failed -> update_status!(task, :upstream_failed, notify?)
+      :skipped -> update_status!(task, :skipped, notify?)
+      :cancelled -> update_status!(task, :failed, notify?)
       :already_processed -> nil
     end
   end
@@ -93,13 +97,17 @@ defmodule Gust.DAG.Runner.TaskExecution do
     {:error, reason}
   end
 
-  def update_status!(task, status) do
-    {:ok, %Flows.Task{run_id: run_id, status: task_status, id: task_id} = task} =
-      Flows.update_task_status(task, status)
-
-    PubSub.broadcast_run_status(run_id, task_status, task_id)
+  def update_status!(task, status, notify? \\ true) do
+    {:ok, task} = Flows.update_task_status(task, status)
+    if notify?, do: broadcast_status(task)
     task
   end
+
+  def broadcast_status(%Flows.Task{run_id: run_id, status: status, id: id}) do
+    PubSub.broadcast_run_status(run_id, status, id)
+  end
+
+  def broadcast_status(nil), do: :ok
 
   def aggregate_status(task_ids) do
     statuses = Flows.get_task_statuses(task_ids)

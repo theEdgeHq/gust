@@ -72,23 +72,32 @@ defmodule Gust.DAG.Runner.DAGWorker do
         :init_stage,
         %State{run: run, dag_def: %Definition{stages: [stage | next_stages]}} = state
       ) do
-    PubSub.broadcast_run_started(run.dag_id, run.id)
-    update_run_status(run, :running)
-
+    started = update_run_status!(run, :running)
+    PubSub.broadcast_run_started(started.dag_id, started.id)
+    PubSub.broadcast_run_status(started.id, started.status)
     {:noreply, transition_to_stage(state, stage, next_stages)}
+  catch
+    :gust_claim_lost -> stop_run(state)
   end
 
   @impl true
-  def handle_call({:restart_task_group, _task_name}, _from, %State{} = state) do
+  def handle_call(message, from, state) do
+    handle_run_call(message, from, state)
+  catch
+    :gust_claim_lost ->
+      teardown(state.dag_def, state.runtime_id)
+      {:stop, :normal, {:error, :stale_claim}, state}
+  end
+
+  defp handle_run_call({:restart_task_group, _task_name}, _from, %State{} = state) do
     {:reply, {:error, :cannot_restart_task_group_on_active_run}, state}
   end
 
-  @impl true
-  def handle_call({:restart_mapped_task, task_id}, _from, %State{} = state) do
+  defp handle_run_call({:restart_mapped_task, task_id}, _from, %State{} = state) do
     with %Flows.Task{} = task <- Flows.get_task(task_id),
          :ok <- validate_mapped_task_restart(state, task),
          {:ok, coord} <- Coord.restart_task(state.coord, task.id),
-         {:ok, task} <- Flows.prepare_task_restart(task) do
+         {:ok, task} <- with_claim!(state.run, fn -> Flows.prepare_task_restart(task) end) do
       state.pager
       |> TaskPager.admit(task)
       |> restart_admitted_task(task, coord, state)
@@ -101,8 +110,7 @@ defmodule Gust.DAG.Runner.DAGWorker do
     end
   end
 
-  @impl true
-  def handle_call({:cancel_task, task_id}, _from, %State{} = state) do
+  defp handle_run_call({:cancel_task, task_id}, _from, %State{} = state) do
     with %Flows.Task{} = task <- Flows.get_task(task_id),
          :ok <- validate_cancel(state, task),
          {:ok, state} <- cancel_task(task, state) do
@@ -117,8 +125,7 @@ defmodule Gust.DAG.Runner.DAGWorker do
     end
   end
 
-  @impl true
-  def handle_call(:stop, _from, %State{} = state) do
+  defp handle_run_call(:stop, _from, %State{} = state) do
     case stop_active_tasks(state) do
       :ok ->
         teardown(state.dag_def, state.runtime_id)
@@ -130,43 +137,53 @@ defmodule Gust.DAG.Runner.DAGWorker do
   end
 
   @impl true
-  def handle_info(
-        {:task_result, result, task_id, status},
-        %State{coord: coord, dag_def: dag_def} = state
-      ) do
-    task = TaskExecution.apply_result(dag_def, task_id, status, result)
+  def handle_info(message, state) do
+    handle_run_message(message, state)
+  catch
+    :gust_claim_lost -> stop_run(state)
+  end
 
-    case Coord.apply_task_result(coord, task, status) do
-      {:continue, coord} ->
-        TaskExecution.finish(task, status)
-        TaskExecution.maybe_report_error(task, status, result, dag_def.name)
-        {:noreply, start_queued_tasks(%{state | coord: coord}, task.id)}
+  defp handle_run_message(
+         {:task_result, result, task_id, status},
+         %State{coord: coord, dag_def: dag_def} = state
+       ) do
+    settled =
+      with_claim!(state.run, fn ->
+        task = TaskExecution.apply_result(dag_def, task_id, status, result)
 
+        case Coord.apply_task_result(coord, task, status) do
+          {:reschedule, coord, task, time} ->
+            {:reschedule, coord, TaskExecution.schedule_retry(task, time, false), time}
+
+          {action, coord} ->
+            {action, coord, TaskExecution.finish(task, status, false), task}
+        end
+      end)
+
+    case settled do
       {:reschedule, coord, task, time} ->
-        task = TaskExecution.schedule_retry(task, time)
-
+        TaskExecution.broadcast_status(task)
         ref = Process.send_after(self(), {:retry_task, task.id}, time)
         coord = Coord.update_restart_timer(coord, task, ref)
-
         {:noreply, %{state | coord: coord}}
 
-      {:finished, coord} ->
-        TaskExecution.finish(task, status)
+      {action, coord, finished_task, task} ->
+        TaskExecution.broadcast_status(finished_task)
         TaskExecution.maybe_report_error(task, status, result, dag_def.name)
         state = %{state | coord: coord}
-        finish_stage(TaskExecution.aggregate_status(state.current_task_ids), state)
 
-      {:waiting, coord} ->
-        TaskExecution.finish(task, status)
-        TaskExecution.maybe_report_error(task, status, result, dag_def.name)
-        pause_run(%{state | coord: coord})
+        case action do
+          :continue -> {:noreply, start_queued_tasks(state, task.id)}
+          :finished -> finish_stage(TaskExecution.aggregate_status(state.current_task_ids), state)
+          :waiting -> pause_run(state)
+        end
     end
   end
 
-  def handle_info({:retry_task, task_id}, %State{dag_def: dag_def, coord: coord} = state) do
+  defp handle_run_message({:retry_task, task_id}, %State{dag_def: dag_def, coord: coord} = state) do
     task = Flows.get_task!(task_id)
 
-    case TaskExecution.start(task, dag_def, self()) do
+    case TaskExecution.start(task, dag_def, self(), state.run.claim_token) do
       {:ok, task} ->
         {:noreply, %{state | coord: Coord.put_running(coord, task.id)}}
 
@@ -180,15 +197,15 @@ defmodule Gust.DAG.Runner.DAGWorker do
     end
   end
 
-  def handle_info(
-        {:renew_claim, token},
-        %State{
-          run: run,
-          reclaim_run_delay: delay,
-          dag_def: dag_def,
-          runtime_id: runtime_id
-        } = state
-      ) do
+  defp handle_run_message(
+         {:renew_claim, token},
+         %State{
+           run: run,
+           reclaim_run_delay: delay,
+           dag_def: dag_def,
+           runtime_id: runtime_id
+         } = state
+       ) do
     run = Claim.renew_run(run.id, token)
 
     if run do
@@ -200,11 +217,10 @@ defmodule Gust.DAG.Runner.DAGWorker do
     end
   end
 
-  @impl true
-  def handle_info(:pause_run, state), do: pause_run(state)
+  defp handle_run_message(:pause_run, state), do: pause_run(state)
 
   defp start_stage(%State{run: run, dag_def: dag_def} = state, stage_names) do
-    stage = StageBuilder.build(stage_names, run.id, dag_def)
+    stage = with_claim!(run, fn -> StageBuilder.build(stage_names, run.id, dag_def) end)
     task_ids = StageBuilder.task_ids(stage)
     {pager, startable_stage} = TaskPager.new(stage)
 
@@ -219,18 +235,19 @@ defmodule Gust.DAG.Runner.DAGWorker do
   end
 
   defp restart_admitted_task({:queued, pager}, task, coord, state) do
-    task = TaskExecution.update_status!(task, :created)
+    task = with_claim!(state.run, fn -> TaskExecution.update_status!(task, :created, false) end)
+    TaskExecution.broadcast_status(task)
 
     {:reply, {:ok, task}, %{state | coord: coord, pager: pager}}
   end
 
   defp restart_admitted_task({:start, pager}, task, coord, state) do
-    case TaskExecution.start(task, state.dag_def, self()) do
+    case TaskExecution.start(task, state.dag_def, self(), state.run.claim_token) do
       {:ok, restarted_task} ->
         {:reply, {:ok, restarted_task}, %{state | coord: coord, pager: pager}}
 
       {:error, reason} ->
-        TaskExecution.fail_start(task, reason)
+        with_claim!(state.run, fn -> TaskExecution.fail_start(task, reason) end)
         {:reply, {:error, reason}, state}
     end
   end
@@ -254,7 +271,7 @@ defmodule Gust.DAG.Runner.DAGWorker do
   end
 
   defp process_stage_entry({:ok, task}, %State{dag_def: dag_def} = state) do
-    case TaskExecution.start(task, dag_def, self()) do
+    case TaskExecution.start(task, dag_def, self(), state.run.claim_token) do
       {:ok, _task} ->
         {:continue, state}
 
@@ -280,13 +297,18 @@ defmodule Gust.DAG.Runner.DAGWorker do
   end
 
   defp process_stage_entry({{:wait_for, wait_for}, task}, %State{coord: coord} = state) do
-    {:ok, task} =
-      Flows.update_task_wait_state(task, %{
-        waiting_for: to_string(wait_for),
-        wait_satisfied_at: nil
-      })
+    task =
+      with_claim!(state.run, fn ->
+        {:ok, task} =
+          Flows.update_task_wait_state(task, %{
+            waiting_for: to_string(wait_for),
+            wait_satisfied_at: nil
+          })
 
-    TaskExecution.update_status!(task, :waiting)
+        TaskExecution.update_status!(task, :waiting, false)
+      end)
+
+    TaskExecution.broadcast_status(task)
 
     case Coord.put_waiting(coord, task.id) do
       {:continue, coord} -> {:continue, %{state | coord: coord}}
@@ -307,23 +329,24 @@ defmodule Gust.DAG.Runner.DAGWorker do
   end
 
   defp finish_run(status, %State{dag_def: dag_def, run: run, runtime_id: runtime_id} = state) do
-    update_run_status(run, Map.fetch!(@status_map, status))
-    {callback_fn_name, _options} = Keyword.pop(dag_def.options, :on_finished_callback)
+    settled = update_run_status!(run, Map.fetch!(@status_map, status))
+    PubSub.broadcast_run_status(settled.id, settled.status)
 
-    if callback_fn_name do
-      dag_def
-      |> runtime_adapter()
-      |> then(& &1.on_finished_callback(dag_def, callback_fn_name, run, status))
+    try do
+      if callback_fn_name = dag_def.options[:on_finished_callback] do
+        runtime_adapter(dag_def).on_finished_callback(dag_def, callback_fn_name, settled, status)
+      end
+    after
+      teardown(dag_def, runtime_id)
     end
 
-    teardown(dag_def, runtime_id)
     {:stop, :normal, state}
   end
 
-  defp pause_run(%State{dag_def: dag_def, run: run, runtime_id: runtime_id} = state) do
-    update_run_status(run, :waiting)
-    teardown(dag_def, runtime_id)
-    {:stop, :normal, state}
+  defp pause_run(%State{run: run} = state) do
+    waiting = update_run_status!(run, :waiting)
+    PubSub.broadcast_run_status(waiting.id, waiting.status)
+    stop_run(state)
   end
 
   defp schedule_pause(state) do
@@ -372,9 +395,11 @@ defmodule Gust.DAG.Runner.DAGWorker do
     end
   end
 
-  defp cancel_execution(%Flows.Task{status: :waiting} = task, %State{}) do
+  defp cancel_execution(%Flows.Task{status: :waiting} = task, %State{run: run}) do
     {:ok, _task} =
-      Flows.update_task_wait_state(task, %{waiting_for: nil, wait_satisfied_at: nil})
+      with_claim!(run, fn ->
+        Flows.update_task_wait_state(task, %{waiting_for: nil, wait_satisfied_at: nil})
+      end)
 
     :ok
   end
@@ -400,12 +425,35 @@ defmodule Gust.DAG.Runner.DAGWorker do
     if TaskStatus.cancellable?(status), do: cancel_execution(task, state), else: :ok
   end
 
-  defp update_run_status(run, status) do
-    {:ok, %Flows.Run{id: id, status: run_status} = run} =
-      Flows.update_run_status(run, status)
+  defp update_run_status!(run, status) do
+    result =
+      if run.claim_token do
+        Flows.update_claimed_run_status(run, status)
+      else
+        Flows.update_run_status(run, status)
+      end
 
-    PubSub.broadcast_run_status(id, run_status)
-    {:ok, run}
+    case result do
+      {:ok, settled} ->
+        settled
+
+      {:error, :stale_claim} ->
+        throw(:gust_claim_lost)
+    end
+  end
+
+  defp with_claim!(%Flows.Run{claim_token: nil}, fun), do: fun.()
+
+  defp with_claim!(%Flows.Run{id: id, claim_token: token}, fun) do
+    case Flows.with_run_claim(id, token, fun) do
+      {:ok, result} -> result
+      {:error, :stale_claim} -> throw(:gust_claim_lost)
+    end
+  end
+
+  defp stop_run(state) do
+    teardown(state.dag_def, state.runtime_id)
+    {:stop, :normal, state}
   end
 
   defp teardown(dag_def, runtime_id) do

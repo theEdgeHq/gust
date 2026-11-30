@@ -24,7 +24,7 @@ defmodule Gust.DAG.TaskWorker.Adapters.Elixir do
         %{task: task, dag_def: dag_def, owner_pid: owner_pid, opts: opts} = state
       ) do
     fn_name = String.to_existing_atom(task.name)
-    args = [task_context(task)]
+    args = [task_context(task, opts)]
 
     Logger.set_task(task.id, task.attempt)
 
@@ -109,6 +109,9 @@ defmodule Gust.DAG.TaskWorker.Adapters.Elixir do
   defp error_result(error, stacktrace),
     do: {:error, error_with_stacktrace(error, stacktrace)}
 
-  defp task_context(task),
+  defp task_context(task, %{run_claim_token: token}),
+    do: %{run_id: task.run_id, params: task.params, run_claim_token: token}
+
+  defp task_context(task, _),
     do: %{run_id: task.run_id, params: task.params}
 end

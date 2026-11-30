@@ -20,7 +20,7 @@ defmodule Gust.DAG.Runner.DAGWorkerTest do
     replace_env(:reclaim_run_delay, 99_999_999)
 
     dag = dag_fixture()
-    run = run_fixture(%{dag_id: dag.id, claim_token: Ecto.UUID.generate()})
+    run = run_fixture(%{dag_id: dag.id, status: :starting, claim_token: Ecto.UUID.generate()})
 
     Gust.RuntimeAdapterMock
     |> expect(:setup, fn dag_def, _runtime_id -> dag_def end)
@@ -709,7 +709,8 @@ defmodule Gust.DAG.Runner.DAGWorkerTest do
 
     Gust.RuntimeAdapterMock
     |> expect(:on_finished_callback, fn ^dag_def, :finished, callback_run, :ok ->
-      assert callback_run.id == run.id
+      assert %{id: id, status: :succeeded, claim_token: token} = callback_run
+      assert id == run.id and token == run.claim_token
       :ok
     end)
     |> expect(:teardown, fn ^dag_def, _runtime_id -> :ok end)
@@ -721,6 +722,49 @@ defmodule Gust.DAG.Runner.DAGWorkerTest do
     send(runner, {:task_result, %{}, task.id, :ok})
 
     assert_receive {:DOWN, ^ref, :process, ^runner, :normal}
+  end
+
+  test "a replaced claim cannot persist a task result or publish a terminal status", %{run: run} do
+    dag_def = %{
+      definition([["only"]], %{"only" => task_options(store_result: true)})
+      | options: [on_finished_callback: :finished]
+    }
+
+    expect_task_starts(1)
+    expect(Gust.RuntimeAdapterMock, :teardown, fn ^dag_def, _runtime_id -> :ok end)
+
+    runner = start_runner(run, dag_def)
+    monitor = Process.monitor(runner)
+    assert_receive {:task_started, task, ^runner}
+
+    replacement = Ecto.UUID.generate()
+
+    {:ok, _} =
+      Flows.get_run!(run.id)
+      |> Flows.Run.changeset(%{claim_token: replacement, status: :starting})
+      |> Gust.Repo.update()
+
+    send(runner, {:task_result, %{"source" => "expired"}, task.id, :ok})
+    assert_receive {:DOWN, ^monitor, :process, ^runner, :normal}
+    assert %{status: :running, result: result} = Flows.get_task!(task.id)
+    assert result == %{}
+    assert %{status: :starting, claim_token: ^replacement} = Flows.get_run!(run.id)
+  end
+
+  test "a replaced claim cannot start its run or create tasks", %{run: run} do
+    dag_def = definition([["only"]])
+    expect(Gust.RuntimeAdapterMock, :teardown, fn ^dag_def, _runtime_id -> :ok end)
+
+    replacement = Ecto.UUID.generate()
+
+    {:ok, _} =
+      run |> Flows.Run.changeset(%{claim_token: replacement}) |> Gust.Repo.update()
+
+    runner = start_runner(run, dag_def)
+    monitor = Process.monitor(runner)
+    assert_receive {:DOWN, ^monitor, :process, ^runner, reason} when reason in [:normal, :noproc]
+    assert Flows.get_run_with_tasks!(run.id).tasks == []
+    assert %{status: :starting, claim_token: ^replacement} = Flows.get_run!(run.id)
   end
 
   describe "mapped task paging" do

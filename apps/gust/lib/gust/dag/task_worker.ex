@@ -35,7 +35,8 @@ defmodule Gust.DAG.TaskWorker do
       @before_compile Gust.DAG.TaskWorker
       alias Gust.DAG
       alias Gust.DAG.Runner.TaskExecution
-      alias Gust.DAG.TaskWorker
+      alias Gust.DAG.{TaskWaiter, TaskWorker}
+      alias Gust.Flows
 
       defguardp normal_exit?(reason)
                 when reason in [:normal, :shutdown] or
@@ -43,6 +44,21 @@ defmodule Gust.DAG.TaskWorker do
                           elem(reason, 0) == :shutdown)
 
       @impl true
+      def init(%{task: task, opts: %{run_claim_token: token}} = init_arg) do
+        Process.flag(:trap_exit, true)
+
+        case Flows.with_run_claim(task.run_id, token, fn ->
+               task |> TaskWaiter.clear_wait() |> TaskExecution.update_status!(:running, false)
+             end) do
+          {:ok, task} ->
+            TaskExecution.broadcast_status(task)
+            {:ok, %{init_arg | task: task}, {:continue, :init_run}}
+
+          {:error, :stale_claim} ->
+            {:stop, :stale_claim}
+        end
+      end
+
       def init(%{task: task} = init_arg) do
         Process.flag(:trap_exit, true)
         task = TaskExecution.update_status!(task, :running)
@@ -98,6 +114,14 @@ defmodule Gust.DAG.TaskWorker do
       defoverridable handle_info: 2
 
       @impl true
+      def handle_info(:run, %{task: task, opts: %{run_claim_token: token}} = state) do
+        if Gust.Flows.current_run_claim?(task.run_id, token) do
+          :run |> super(state) |> TaskWorker.publish_os_pid(state)
+        else
+          {:stop, :normal, state}
+        end
+      end
+
       def handle_info(message, state) do
         message
         |> super(state)
