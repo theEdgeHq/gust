@@ -316,8 +316,20 @@ defmodule Gust.Flows do
   end
 
   @doc """
-  Updates a task map index and its persisted parameters.
+  Updates a task map index and its persisted parameters. A claimed expansion
+  acquires the run lock on its first mapping write and holds it until the
+  expander's transaction ends.
   """
+  def update_task_mapping(%Task{mapping_claim_token: token} = task, map_index, params)
+      when is_binary(token) do
+    unless Repo.in_transaction?() do
+      raise ArgumentError, "claimed task expansion requires a Gust.Repo transaction"
+    end
+
+    unless lock_run_claim?(task.run_id, token), do: throw(:gust_claim_lost)
+    update_task_mapping(%{task | mapping_claim_token: nil}, map_index, params)
+  end
+
   def update_task_mapping(task, map_index, params) do
     Task.changeset(task, %{map_index: map_index, params: params})
     |> Repo.update()
@@ -585,10 +597,23 @@ defmodule Gust.Flows do
   @doc "Runs short writes in Gust.Repo while the run claim is held."
   def with_run_claim(id, token, fun) when is_binary(token) and is_function(fun, 0) do
     Repo.transaction(fn ->
-      query = from run in active_claim(id, token), select: run.id, lock: "FOR UPDATE"
-
-      if Repo.one(query) == id, do: fun.(), else: Repo.rollback(:stale_claim)
+      if lock_run_claim?(id, token), do: fun.(), else: Repo.rollback(:stale_claim)
     end)
+  end
+
+  @doc false
+  def with_run_claim!(_id, nil, fun), do: fun.()
+
+  def with_run_claim!(id, token, fun) do
+    case with_run_claim(id, token, fun) do
+      {:ok, result} -> result
+      {:error, :stale_claim} -> throw(:gust_claim_lost)
+    end
+  end
+
+  defp lock_run_claim?(id, token) do
+    query = from run in active_claim(id, token), select: run.id, lock: "FOR UPDATE"
+    Repo.one(query) == id
   end
 
   @doc false

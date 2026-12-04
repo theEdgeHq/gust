@@ -29,6 +29,7 @@ defmodule Gust.Flows.Task do
     field :retry_at, :utc_datetime_usec
     field :attempt, :integer, default: 1
     field :map_index, :integer
+    field :mapping_claim_token, :string, virtual: true, redact: true
     belongs_to :run, Gust.Flows.Run
     has_many :logs, Gust.Flows.Log
 
@@ -56,6 +57,7 @@ defmodule Gust.Flows.Task do
           retry_at: DateTime.t() | nil,
           attempt: integer(),
           map_index: integer() | nil,
+          mapping_claim_token: String.t() | nil,
           run_id: integer() | nil,
           run: Gust.Flows.Run.t() | Ecto.Association.NotLoaded.t(),
           logs: [Gust.Flows.Log.t()] | Ecto.Association.NotLoaded.t(),

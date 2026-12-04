@@ -220,7 +220,7 @@ defmodule Gust.DAG.Runner.DAGWorker do
   defp handle_run_message(:pause_run, state), do: pause_run(state)
 
   defp start_stage(%State{run: run, dag_def: dag_def} = state, stage_names) do
-    stage = with_claim!(run, fn -> StageBuilder.build(stage_names, run.id, dag_def) end)
+    stage = StageBuilder.build(stage_names, run.id, dag_def, run.claim_token)
     task_ids = StageBuilder.task_ids(stage)
     {pager, startable_stage} = TaskPager.new(stage)
 
@@ -442,13 +442,8 @@ defmodule Gust.DAG.Runner.DAGWorker do
     end
   end
 
-  defp with_claim!(%Flows.Run{claim_token: nil}, fun), do: fun.()
-
   defp with_claim!(%Flows.Run{id: id, claim_token: token}, fun) do
-    case Flows.with_run_claim(id, token, fun) do
-      {:ok, result} -> result
-      {:error, :stale_claim} -> throw(:gust_claim_lost)
-    end
+    Flows.with_run_claim!(id, token, fun)
   end
 
   defp stop_run(state) do

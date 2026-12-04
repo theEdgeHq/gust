@@ -1,6 +1,12 @@
 defmodule Gust.DAG.TaskExpander do
   @moduledoc false
 
+  @doc """
+  Persists one mapped group in a single Gust.Repo transaction. Update the
+  supplied head with `Gust.Flows.update_task_mapping/3` before creating or
+  changing any other instance. That write checks the original claim even
+  if it changed after the runner prepared the stage.
+  """
   @callback expand_over(
               params_list :: list(),
               task :: struct(),
