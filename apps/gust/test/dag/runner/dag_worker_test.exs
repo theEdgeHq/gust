@@ -20,7 +20,16 @@ defmodule Gust.DAG.Runner.DAGWorkerTest do
     replace_env(:reclaim_run_delay, 99_999_999)
 
     dag = dag_fixture()
-    run = run_fixture(%{dag_id: dag.id, status: :starting, claim_token: Ecto.UUID.generate()})
+
+    run =
+      run_fixture(%{
+        dag_id: dag.id,
+        status: :starting,
+        claim_token: Ecto.UUID.generate(),
+        claim_expires_at: DateTime.add(DateTime.utc_now(), 60)
+      })
+
+    run = %{run | claim_deadline_ms: System.monotonic_time(:millisecond) + 60_000}
 
     Gust.RuntimeAdapterMock
     |> expect(:setup, fn dag_def, _runtime_id -> dag_def end)
@@ -546,7 +555,8 @@ defmodule Gust.DAG.Runner.DAGWorkerTest do
     expires_at = DateTime.add(DateTime.utc_now(), 60)
 
     Gust.RunClaimMock
-    |> stub(:renew_run, fn run_id, token ->
+    |> stub(:renew_run, fn run_id, token, opts ->
+      assert is_integer(opts[:deadline])
       assert run_id == run.id
       assert token == run.claim_token
       send(test_pid, {:renewed, self()})
@@ -584,7 +594,7 @@ defmodule Gust.DAG.Runner.DAGWorkerTest do
     expect_task_starts(1)
 
     Gust.RunClaimMock
-    |> expect(:renew_run, fn run_id, token ->
+    |> expect(:renew_run, fn run_id, token, _opts ->
       assert run_id == run.id
       assert token == run.claim_token
       nil

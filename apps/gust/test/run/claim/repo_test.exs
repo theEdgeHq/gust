@@ -64,14 +64,52 @@ defmodule Run.Claim.RepoTest do
     replacement = Claim.next_run()
     assert replacement.id == run.id
     refute replacement.claim_token == run.claim_token
-    assert :ok = Claim.defer_start(run)
+    assert :ok = Claim.defer_start(run, 5)
     assert Flows.get_run!(run.id).claim_expires_at == replacement.claim_expires_at
 
-    assert :ok = Claim.defer_start(replacement)
+    assert :ok = Claim.defer_start(replacement, 5)
     deferred = Flows.get_run!(run.id)
     assert deferred.status == :starting
     assert deferred.claim_token == replacement.claim_token
     assert DateTime.compare(deferred.claim_expires_at, replacement.claim_expires_at) == :lt
+  end
+
+  test "claim, renewal and defer all use the database clock across session time zones", %{
+    dag: dag
+  } do
+    Repo.query!("SET LOCAL TIME ZONE 'Pacific/Auckland'")
+    run = run_fixture(%{dag_id: dag.id, status: :enqueued})
+
+    before = database_time()
+    claimed = Claim.next_run()
+    assert claimed.id == run.id
+    assert DateTime.diff(claimed.claim_expires_at, before, :second) in 14..16
+
+    renewed = Claim.renew_run(run.id, claimed.claim_token)
+    assert DateTime.diff(renewed.claim_expires_at, database_time(), :second) in 14..15
+
+    assert :ok = Claim.defer_start(renewed, 30)
+
+    assert DateTime.diff(Flows.get_run!(run.id).claim_expires_at, database_time(), :second) in 29..30
+
+    assert is_nil(Claim.next_run())
+  end
+
+  test "expired claims cannot write even before another worker takes over", %{dag: dag} do
+    run =
+      run_fixture(%{
+        dag_id: dag.id,
+        status: :running,
+        claim_token: Ecto.UUID.generate(),
+        claim_expires_at: DateTime.add(DateTime.utc_now(), -1)
+      })
+
+    assert {:error, :stale_claim} = Flows.update_claimed_run_status(run, :succeeded)
+
+    assert {:error, :stale_claim} =
+             Flows.with_run_claim(run.id, run.claim_token, fn -> flunk("stale write") end)
+
+    refute Flows.current_run_claim?(run.id, run.claim_token)
   end
 
   describe "next_run/0" do
@@ -179,5 +217,10 @@ defmodule Run.Claim.RepoTest do
     test "nothing to claim" do
       assert is_nil(Claim.next_run())
     end
+  end
+
+  defp database_time do
+    %{rows: [[time]]} = Repo.query!("SELECT clock_timestamp() AT TIME ZONE 'UTC'")
+    DateTime.from_naive!(time, "Etc/UTC")
   end
 end

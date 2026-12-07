@@ -15,6 +15,7 @@ defmodule Gust.Flows.Run do
     field :claimed_by, :string
     field :claim_expires_at, :utc_datetime_usec
     field :claim_token, Ecto.UUID
+    field :claim_deadline_ms, :integer, virtual: true
 
     has_many :tasks, Gust.Flows.Task
 

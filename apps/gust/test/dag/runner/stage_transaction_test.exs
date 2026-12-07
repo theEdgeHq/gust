@@ -31,7 +31,16 @@ defmodule Gust.DAG.Runner.StageTransactionTest do
     name = "stage_transaction_" <> String.replace(Ecto.UUID.generate(), "-", "")
     dag = dag_fixture(%{name: name})
     on_exit(fn -> Flows.delete_dag!(dag) end)
-    run = run_fixture(%{dag_id: dag.id, status: :starting, claim_token: Ecto.UUID.generate()})
+
+    run =
+      run_fixture(%{
+        dag_id: dag.id,
+        status: :starting,
+        claim_token: Ecto.UUID.generate(),
+        claim_expires_at: DateTime.add(DateTime.utc_now(), 60)
+      })
+
+    run = %{run | claim_deadline_ms: System.monotonic_time(:millisecond) + 60_000}
 
     task_fixture(%{
       run_id: run.id,
@@ -103,6 +112,70 @@ defmodule Gust.DAG.Runner.StageTransactionTest do
     assert_receive {:DOWN, ^monitor, :process, ^runner, :normal}, 5_000
     assert_unmapped(run)
     assert %{status: :starting, claim_token: ^token} = Flows.get_run!(run.id)
+  end
+
+  test "a write waiting for the claim lock checks expiry after acquiring it", %{run: run} do
+    parent = self()
+
+    Repo.query!(
+      """
+      UPDATE gust_runs SET claim_expires_at =
+        (clock_timestamp() AT TIME ZONE 'UTC') + interval '1 second'
+      WHERE id = $1
+      """,
+      [run.id]
+    )
+
+    lock =
+      Task.async(fn ->
+        Repo.transaction(fn ->
+          Repo.query!("SELECT id FROM gust_runs WHERE id = $1 FOR UPDATE", [run.id])
+          send(parent, :claim_locked)
+
+          receive do
+            :release_claim -> :ok
+          after
+            5_000 -> flunk("test did not release the claim row")
+          end
+        end)
+      end)
+
+    assert_receive :claim_locked, 1_000
+
+    writer =
+      Task.async(fn ->
+        # The PID must describe the same connection as the write under test.
+        Repo.checkout(fn ->
+          %{rows: [[backend]]} = Repo.query!("SELECT pg_backend_pid()")
+          send(parent, {:claim_writer, backend})
+
+          Flows.with_run_claim(run.id, run.claim_token, fn ->
+            send(parent, :expired_write_admitted)
+          end)
+        end)
+      end)
+
+    assert_receive {:claim_writer, backend}, 1_000
+    assert waiting_for_lock?(backend, 30)
+    Repo.query!("SELECT pg_sleep(1)")
+    send(lock.pid, :release_claim)
+
+    assert {:ok, :ok} = Task.await(lock)
+    assert {:error, :stale_claim} = Task.await(writer)
+    refute_received :expired_write_admitted
+  end
+
+  defp waiting_for_lock?(_backend, 0), do: false
+
+  defp waiting_for_lock?(backend, attempts) do
+    case Repo.query!("SELECT wait_event_type FROM pg_stat_activity WHERE pid = $1", [backend]) do
+      %{rows: [["Lock"]]} ->
+        true
+
+      _ ->
+        Process.sleep(10)
+        waiting_for_lock?(backend, attempts - 1)
+    end
   end
 
   defp start_runner(run) do

@@ -77,16 +77,19 @@ defmodule Gust.Run.ClaimerTest do
     occupied = self()
 
     Gust.RunClaimMock
-    |> expect(:next_run, fn -> first end)
+    |> expect(:next_run, 2, fn -> first end)
     |> expect(:next_run, fn -> second end)
     |> expect(:next_run, fn -> nil end)
-    |> expect(:defer_start, fn ^first -> :ok end)
+    |> expect(:defer_start, fn ^first, 5 -> :ok end)
+    |> expect(:defer_start, fn ^first, 10 -> :ok end)
 
     Gust.DAGLoaderMock
-    |> expect(:get_definition, 2, fn _ -> {:ok, definition} end)
+    |> expect(:get_definition, 3, fn _ -> {:ok, definition} end)
 
     Gust.DAGRunnerSupervisorMock
-    |> expect(:start_child, fn ^first, ^definition -> {:error, {:already_started, occupied}} end)
+    |> expect(:start_child, 2, fn ^first, ^definition ->
+      {:error, {:already_started, occupied}}
+    end)
     |> expect(:start_child, fn ^second, ^definition -> {:ok, occupied} end)
 
     PubSub.subscribe_runs_claimed()
