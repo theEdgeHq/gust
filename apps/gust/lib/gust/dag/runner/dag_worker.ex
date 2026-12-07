@@ -93,6 +93,17 @@ defmodule Gust.DAG.Runner.DAGWorker do
     {:reply, {:error, :cannot_restart_task_group_on_active_run}, state}
   end
 
+  defp handle_run_call({:resize_mapped_task_group, name, size}, _from, state) do
+    case with_claim!(state.run, fn -> TaskPager.resize(state.pager, name, size) end) do
+      {:ok, pager, task_ids} ->
+        state = start_released_tasks(%{state | pager: pager}, task_ids)
+        {:reply, {:ok, length(task_ids)}, state}
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
+    end
+  end
+
   defp handle_run_call({:restart_mapped_task, task_id}, _from, %State{} = state) do
     with %Flows.Task{} = task <- Flows.get_task(task_id),
          :ok <- validate_mapped_task_restart(state, task),
@@ -254,8 +265,11 @@ defmodule Gust.DAG.Runner.DAGWorker do
 
   defp start_queued_tasks(%State{pager: pager} = state, settled_task_id) do
     {pager, task_ids} = TaskPager.settle(pager, settled_task_id)
+    start_released_tasks(%{state | pager: pager}, task_ids)
+  end
 
-    Enum.reduce(task_ids, %{state | pager: pager}, fn task_id, state ->
+  defp start_released_tasks(state, task_ids) do
+    Enum.reduce(task_ids, state, fn task_id, state ->
       {:continue, state} = process_stage_entry({:ok, Flows.get_task!(task_id)}, state)
       state
     end)

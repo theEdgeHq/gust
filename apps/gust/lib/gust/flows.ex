@@ -6,6 +6,7 @@ defmodule Gust.Flows do
   Flow-related data, such as DAGs, Runs, Tasks, and Secrets.
   """
 
+  alias Gust.DAG.Runner.RunGateway
   alias Gust.Flows.{Dag, Log, Run, Secret, Task}
   import Ecto.Query, warn: false
   alias Gust.Repo
@@ -101,6 +102,20 @@ defmodule Gust.Flows do
 
   """
   def get_run!(id), do: Repo.get!(Run, id)
+
+  @doc """
+  Resizes one paged or rolling mapped task group in the active run's current stage.
+
+  The size is clamped to at least one. Returns `{:ok, count}` with the number of
+  queued tasks released immediately. The change lasts until the stage ends or
+  its coordinator stops.
+  """
+  @spec resize_mapped_task_group(Run.t(), String.t(), integer()) ::
+          {:ok, non_neg_integer()} | {:error, term()}
+  def resize_mapped_task_group(%Run{} = run, task_name, size)
+      when is_binary(task_name) and is_integer(size) do
+    RunGateway.call(run, {:resize_mapped_task_group, task_name, size})
+  end
 
   @doc """
   Gets a single run with its tasks preloaded.

@@ -91,6 +91,20 @@ The default `:paged` scheduling waits for the current page to finish before
 starting the next. In either mode, an automatic retry holds its slot until it
 finishes. Gust reads these settings when it starts a mapped task stage.
 
+To adjust an existing group in the current stage of a running DAG, call:
+
+```elixir
+Gust.Flows.resize_mapped_task_group(Gust.Flows.get_run!(run_id), "fetch", 10)
+```
+
+Rolling groups fill any new slots immediately. If the new limit is below the
+active count, running or retrying tasks keep their slots and new tasks start
+once the active count falls below the limit. Paged groups apply the new size
+when the current page finishes. The call returns `{:ok, count}` for tasks released
+immediately, or `{:error, :task_group_not_paged}` if the current stage has no
+tracked group by that name. The change is local to the active coordinator and
+resets when the stage ends or the run is reclaimed.
+
 ## DAG Adapters
 
 Gust parses and runs DAGs through language adapters registered under

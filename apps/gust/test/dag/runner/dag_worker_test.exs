@@ -768,6 +768,46 @@ defmodule Gust.DAG.Runner.DAGWorkerTest do
   end
 
   describe "mapped task paging" do
+    test "resizes a live rolling group without releasing its backlog", %{run: run} do
+      replace_env(:mapped_tasks, max_parallel: 3, scheduling: :rolling)
+      dag_def = mapped_definition(run, ["a", "b", "c", "d", "e", "f"])
+      expect_task_starts(6)
+      expect(Gust.RuntimeAdapterMock, :teardown, fn ^dag_def, _runtime_id -> :ok end)
+
+      Gust.PubSub.subscribe_run(run.id)
+      runner = start_runner(run, dag_def)
+      ref = Process.monitor(runner)
+
+      active =
+        for index <- 0..2 do
+          assert_receive {:task_started, %Flows.Task{map_index: ^index} = task, ^runner}
+          task
+        end
+
+      assert {:error, :task_group_not_paged} = Flows.resize_mapped_task_group(run, "missing", 1)
+      assert {:ok, 0} = Flows.resize_mapped_task_group(run, "mapped", 1)
+
+      [first, second, third] = active
+      send(runner, {:task_result, %{}, first.id, :ok})
+      send(runner, {:task_result, %{}, second.id, :ok})
+      assert_task_status(second.id, :succeeded)
+      refute_receive {:task_started, _, ^runner}, 100
+
+      send(runner, {:task_result, %{}, third.id, :ok})
+      assert_receive {:task_started, %Flows.Task{map_index: 3} = fourth, ^runner}
+
+      assert {:ok, 1} = Flows.resize_mapped_task_group(run, "mapped", 2)
+      assert_receive {:task_started, %Flows.Task{map_index: 4} = fifth, ^runner}
+      refute_receive {:task_started, _, ^runner}, 100
+
+      send(runner, {:task_result, %{}, fourth.id, :ok})
+      assert_receive {:task_started, %Flows.Task{map_index: 5} = sixth, ^runner}
+      send(runner, {:task_result, %{}, fifth.id, :ok})
+      send(runner, {:task_result, %{}, sixth.id, :ok})
+      assert_receive {:DOWN, ^ref, :process, ^runner, :normal}
+      assert Flows.get_run!(run.id).status == :succeeded
+    end
+
     test "starts each page after the previous one settles", %{run: run} do
       replace_env(:mapped_tasks, max_parallel: 2)
       dag_def = mapped_definition(run, ["a", "b", "c"])

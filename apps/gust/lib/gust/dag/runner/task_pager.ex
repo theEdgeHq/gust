@@ -33,9 +33,20 @@ defmodule Gust.DAG.Runner.TaskPager do
     group = pager.groups[name]
 
     if group && MapSet.member?(group.active, task_id) do
-      release(pager, name, group, task_id)
+      release(pager, name, %{group | active: MapSet.delete(group.active, task_id)})
     else
       {pager, []}
+    end
+  end
+
+  def resize(%__MODULE__{} = pager, name, size) when is_integer(size) do
+    case Map.fetch(pager.groups, name) do
+      {:ok, group} ->
+        {pager, started} = release(pager, name, %{group | size: max(size, 1)})
+        {:ok, pager, started}
+
+      :error ->
+        {:error, :task_group_not_paged}
     end
   end
 
@@ -85,13 +96,12 @@ defmodule Gust.DAG.Runner.TaskPager do
     }
   end
 
-  defp release(pager, name, group, task_id) do
-    group = %{group | active: MapSet.delete(group.active, task_id)}
-
-    available = group.size - MapSet.size(group.active)
+  defp release(pager, name, group) do
+    active_count = MapSet.size(group.active)
+    available = max(group.size - active_count, 0)
 
     capacity =
-      if group.scheduling == :rolling or available == group.size, do: available, else: 0
+      if group.scheduling == :rolling or active_count == 0, do: available, else: 0
 
     {started, pending, queued} = take_queued(group.pending, pager.queued, capacity, [])
     group = %{group | active: Enum.into(started, group.active), pending: pending}
@@ -99,7 +109,9 @@ defmodule Gust.DAG.Runner.TaskPager do
     {%{pager | groups: Map.put(pager.groups, name, group), queued: queued}, started}
   end
 
-  defp take_queued(pending, queued, 0, started), do: {Enum.reverse(started), pending, queued}
+  defp take_queued(pending, queued, capacity, started) when capacity <= 0,
+    do: {Enum.reverse(started), pending, queued}
+
   defp take_queued([], queued, _capacity, started), do: {Enum.reverse(started), [], queued}
 
   defp take_queued([id | pending], queued, capacity, started) do
