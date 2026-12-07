@@ -42,11 +42,12 @@ defmodule Gust.DAG.Runner.TaskPager do
   def resize(%__MODULE__{} = pager, name, size) when is_integer(size) do
     case Map.fetch(pager.groups, name) do
       {:ok, group} ->
-        {pager, started} = release(pager, name, %{group | size: max(size, 1)})
-        {:ok, pager, started}
+        size = max(size, 1)
+        {pager, task_ids} = release(pager, name, %{group | size: size})
+        {:ok, pager, %{previous_size: group.size, size: size, task_ids: task_ids}}
 
       :error ->
-        {:error, :task_group_not_paged}
+        {:error, :task_group_not_found}
     end
   end
 

@@ -107,8 +107,8 @@ defmodule Gust.Flows do
   Resizes one paged or rolling mapped task group in the active run's current stage.
 
   The size is clamped to at least one. Returns `{:ok, count}` with the number of
-  queued tasks released immediately. The change lasts until the stage ends or
-  its coordinator stops.
+  queued tasks the coordinator will start after replying. The change lasts until
+  the stage ends or its coordinator stops.
   """
   @spec resize_mapped_task_group(Run.t(), String.t(), integer()) ::
           {:ok, non_neg_integer()} | {:error, term()}

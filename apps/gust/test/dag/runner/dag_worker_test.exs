@@ -784,7 +784,7 @@ defmodule Gust.DAG.Runner.DAGWorkerTest do
           task
         end
 
-      assert {:error, :task_group_not_paged} = Flows.resize_mapped_task_group(run, "missing", 1)
+      assert {:error, :task_group_not_found} = Flows.resize_mapped_task_group(run, "missing", 1)
       assert {:ok, 0} = Flows.resize_mapped_task_group(run, "mapped", 1)
 
       [first, second, third] = active
@@ -806,6 +806,48 @@ defmodule Gust.DAG.Runner.DAGWorkerTest do
       send(runner, {:task_result, %{}, sixth.id, :ok})
       assert_receive {:DOWN, ^ref, :process, ^runner, :normal}
       assert Flows.get_run!(run.id).status == :succeeded
+    end
+
+    test "acknowledges a resize before starting newly released workers", %{run: run} do
+      replace_env(:mapped_tasks, max_parallel: 1, scheduling: :rolling)
+      dag_def = mapped_definition(run, ["a", "b"])
+      expect_task_starts(1)
+      test_pid = self()
+
+      expect(Gust.DAGTaskRunnerSupervisorMock, :start_child, fn task, _, owner_pid, _ ->
+        send(test_pid, {:starting_resized_task, task.map_index, owner_pid})
+
+        receive do
+          :allow_start -> {:ok, self()}
+        after
+          2_000 -> flunk("resize reply did not arrive before worker startup")
+        end
+      end)
+
+      runner = start_runner(run, dag_def)
+      assert_receive {:task_started, %Flows.Task{map_index: 0}, ^runner}, 1_000
+      assert {:ok, 1} = Flows.resize_mapped_task_group(run, "mapped", 2)
+      assert_receive {:starting_resized_task, 1, ^runner}, 1_000
+      send(runner, :allow_start)
+    end
+
+    test "rejects a resize from a replaced claim without starting queued tasks", %{run: run} do
+      replace_env(:mapped_tasks, max_parallel: 1, scheduling: :rolling)
+      dag_def = mapped_definition(run, ["a", "b"])
+      expect_task_starts(1)
+      expect(Gust.RuntimeAdapterMock, :teardown, fn ^dag_def, _runtime_id -> :ok end)
+
+      runner = start_runner(run, dag_def)
+      ref = Process.monitor(runner)
+      assert_receive {:task_started, %Flows.Task{map_index: 0}, ^runner}, 1_000
+
+      Flows.get_run!(run.id)
+      |> Flows.Run.changeset(%{claim_token: Ecto.UUID.generate()})
+      |> Gust.Repo.update!()
+
+      assert {:error, :stale_claim} = Flows.resize_mapped_task_group(run, "mapped", 2)
+      assert_receive {:DOWN, ^ref, :process, ^runner, :normal}, 1_000
+      assert Flows.get_task_by_name("mapped", run.id, 1).status == :created
     end
 
     test "starts each page after the previous one settles", %{run: run} do

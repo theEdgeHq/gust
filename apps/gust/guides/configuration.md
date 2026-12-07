@@ -100,10 +100,15 @@ Gust.Flows.resize_mapped_task_group(Gust.Flows.get_run!(run_id), "fetch", 10)
 Rolling groups fill any new slots immediately. If the new limit is below the
 active count, running or retrying tasks keep their slots and new tasks start
 once the active count falls below the limit. Paged groups apply the new size
-when the current page finishes. The call returns `{:ok, count}` for tasks released
-immediately, or `{:error, :task_group_not_paged}` if the current stage has no
-tracked group by that name. The change is local to the active coordinator and
-resets when the stage ends or the run is reclaimed.
+when the current page finishes. The call returns `{:ok, count}` once the resize
+is accepted, with the number of queued tasks the coordinator will start after
+replying. `{:error, :task_group_not_found}` means the current stage has no
+tracked group by that name. Gust logs the run, group, previous and effective
+limits, and released count.
+
+After reclaim, Gust rebuilds the stage using the configured `max_parallel`,
+which may be higher than the temporary limit. Change the configuration if a
+lower limit needs to apply to rebuilt or future stages.
 
 ## DAG Adapters
 
