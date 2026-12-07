@@ -163,6 +163,77 @@ defmodule Gust.DAG.Runner.TaskPagerTest do
     assert {_pager, [2]} = TaskPager.settle(pager, 1)
   end
 
+  test "settling an over-capacity rolling group leaves its queue intact" do
+    Application.put_env(:gust, :mapped_tasks, max_parallel: 4, scheduling: :rolling)
+    {pager, _startable} = TaskPager.new(mapped_stage(10))
+    pager = put_in(pager.groups["mapped"].size, 1)
+
+    assert {pager, []} = TaskPager.settle(pager, 0)
+    assert {pager, []} = TaskPager.settle(pager, 1)
+    assert {pager, []} = TaskPager.settle(pager, 2)
+    assert {_pager, [4]} = TaskPager.settle(pager, 3)
+  end
+
+  test "resizing a rolling group never starts work above its new limit" do
+    for original_size <- 1..6, requested_size <- 0..8 do
+      Application.put_env(:gust, :mapped_tasks, max_parallel: original_size, scheduling: :rolling)
+      {pager, _startable} = TaskPager.new(mapped_stage(10))
+      size = max(requested_size, 1)
+
+      assert {:ok, pager, %{previous_size: ^original_size, size: ^size, task_ids: started}} =
+               TaskPager.resize(pager, "mapped", requested_size)
+
+      assert length(started) == max(size - original_size, 0)
+      assert pager.groups["mapped"].size == size
+
+      pager =
+        Enum.reduce(0..9, pager, fn task_id, pager ->
+          active_before = MapSet.size(pager.groups["mapped"].active)
+          {pager, _started} = TaskPager.settle(pager, task_id)
+          assert MapSet.size(pager.groups["mapped"].active) <= max(size, active_before - 1)
+          pager
+        end)
+
+      assert Enum.empty?(pager.groups["mapped"].active)
+      assert Enum.empty?(pager.queued)
+    end
+  end
+
+  test "a paged group applies the new size to its next page" do
+    {pager, _startable} = TaskPager.new(mapped_stage(6))
+
+    assert {:ok, pager, %{task_ids: []}} = TaskPager.resize(pager, "mapped", 3)
+    assert {pager, []} = TaskPager.settle(pager, 0)
+    assert {_pager, [2, 3, 4]} = TaskPager.settle(pager, 1)
+  end
+
+  test "a rolling group queues a restart while it is over capacity" do
+    Application.put_env(:gust, :mapped_tasks, max_parallel: 3, scheduling: :rolling)
+
+    restarted = task(10, "mapped", 10)
+    {pager, _startable} = TaskPager.new(mapped_stage(5) ++ [{:already_processed, restarted}])
+
+    assert {:ok, pager, %{task_ids: []}} = TaskPager.resize(pager, "mapped", 1)
+    assert {:queued, pager} = TaskPager.admit(pager, restarted)
+    assert {pager, []} = TaskPager.settle(pager, 0)
+    assert {pager, []} = TaskPager.settle(pager, 1)
+    assert {pager, [10]} = TaskPager.settle(pager, 2)
+    assert {pager, [3]} = TaskPager.settle(pager, 10)
+    refute TaskPager.queued?(pager, 10)
+  end
+
+  test "growing a drained paged group does not restart its previous page" do
+    {pager, _startable} = TaskPager.new(mapped_stage(3))
+    assert {pager, []} = TaskPager.settle(pager, 0)
+    assert {pager, [2]} = TaskPager.settle(pager, 1)
+    assert {pager, []} = TaskPager.settle(pager, 2)
+
+    assert {:ok, pager, %{previous_size: 2, size: 3, task_ids: []}} =
+             TaskPager.resize(pager, "mapped", 3)
+
+    assert {:start, _pager} = TaskPager.admit(pager, task(0, "mapped", 0))
+  end
+
   defp mapped_stage(count), do: Enum.map(0..(count - 1), &{:ok, task(&1, "mapped", &1)})
 
   defp task(id, name, map_index), do: %{id: id, name: name, map_index: map_index}

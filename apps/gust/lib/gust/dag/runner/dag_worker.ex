@@ -2,6 +2,8 @@ defmodule Gust.DAG.Runner.DAGWorker do
   @moduledoc false
   use GenServer
 
+  require Logger
+
   alias Gust.DAG.{Adapter, Definition, TaskStatus}
   alias Gust.DAG.Runner.{StageBuilder, TaskExecution, TaskPager}
   alias Gust.DAG.StageCoordinator, as: Coord
@@ -69,6 +71,10 @@ defmodule Gust.DAG.Runner.DAGWorker do
     :gust_claim_lost -> stop_run(state)
   end
 
+  def handle_continue({:start_released_tasks, task_ids}, state) do
+    {:noreply, start_released_tasks(state, task_ids)}
+  end
+
   @impl true
   def handle_call(message, from, state) do
     handle_run_call(message, from, state)
@@ -80,6 +86,29 @@ defmodule Gust.DAG.Runner.DAGWorker do
 
   defp handle_run_call({:restart_task_group, _task_name}, _from, %State{} = state) do
     {:reply, {:error, :cannot_restart_task_group_on_active_run}, state}
+  end
+
+  defp handle_run_call({:resize_mapped_task_group, name, size}, _from, state) do
+    # Only the current claim owner may change which tasks the pager releases.
+    case with_claim!(state.run, fn -> TaskPager.resize(state.pager, name, size) end) do
+      {:ok, pager, %{previous_size: previous_size, size: size, task_ids: task_ids}} ->
+        released = length(task_ids)
+
+        Logger.info(
+          "Resized Gust run #{state.run.id} mapped group #{inspect(name)} from #{previous_size} to #{size} (#{released} tasks released)",
+          gust_run_id: state.run.id,
+          task_group: name,
+          previous_size: previous_size,
+          size: size,
+          released_tasks: released
+        )
+
+        {:reply, {:ok, released}, %{state | pager: pager},
+         {:continue, {:start_released_tasks, task_ids}}}
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
+    end
   end
 
   defp handle_run_call({:restart_mapped_task, task_id}, _from, %State{} = state) do
@@ -233,8 +262,11 @@ defmodule Gust.DAG.Runner.DAGWorker do
 
   defp start_queued_tasks(%State{pager: pager} = state, settled_task_id) do
     {pager, task_ids} = TaskPager.settle(pager, settled_task_id)
+    start_released_tasks(%{state | pager: pager}, task_ids)
+  end
 
-    Enum.reduce(task_ids, %{state | pager: pager}, fn task_id, state ->
+  defp start_released_tasks(state, task_ids) do
+    Enum.reduce(task_ids, state, fn task_id, state ->
       {:continue, state} = process_stage_entry({:ok, Flows.get_task!(task_id)}, state)
       state
     end)
