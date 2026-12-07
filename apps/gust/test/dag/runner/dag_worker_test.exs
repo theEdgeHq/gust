@@ -538,21 +538,19 @@ defmodule Gust.DAG.Runner.DAGWorkerTest do
     assert Process.alive?(runner)
   end
 
-  test "renews its run lease and retains the renewed run", %{run: run} do
+  test "renews its claim while the coordinator cannot process messages", %{run: run} do
+    replace_env(:reclaim_run_delay, 50)
     dag_def = definition([["active"]])
     expect_task_starts(1)
-
-    renewed_run = %{
-      run
-      | status: :running,
-        claim_expires_at: DateTime.add(DateTime.utc_now(), 60)
-    }
+    test_pid = self()
+    expires_at = DateTime.add(DateTime.utc_now(), 60)
 
     Gust.RunClaimMock
-    |> expect(:renew_run, fn run_id, token ->
+    |> stub(:renew_run, fn run_id, token ->
       assert run_id == run.id
       assert token == run.claim_token
-      renewed_run
+      send(test_pid, {:renewed, self()})
+      %{run | claim_expires_at: expires_at}
     end)
 
     Gust.RuntimeAdapterMock
@@ -562,15 +560,26 @@ defmodule Gust.DAG.Runner.DAGWorkerTest do
     ref = Process.monitor(runner)
 
     assert_receive {:task_started, task, ^runner}
-    send(runner, {:renew_claim, run.claim_token})
 
-    assert %{run: ^renewed_run} = :sys.get_state(runner)
+    :ok = :sys.suspend(runner)
+
+    renewal_ref =
+      try do
+        assert_receive {:renewed, renewer}, 1_000
+        refute renewer == runner
+        assert_receive {:renewed, ^renewer}, 1_000
+        Process.monitor(renewer)
+      after
+        :ok = :sys.resume(runner)
+      end
 
     send(runner, {:task_result, %{}, task.id, :ok})
     assert_receive {:DOWN, ^ref, :process, ^runner, :normal}
+    assert_receive {:DOWN, ^renewal_ref, :process, _, :normal}
   end
 
   test "stops and tears down its runtime when the run lease is lost", %{run: run} do
+    replace_env(:reclaim_run_delay, 50)
     dag_def = definition([["active"]])
     expect_task_starts(1)
 
@@ -588,9 +597,20 @@ defmodule Gust.DAG.Runner.DAGWorkerTest do
     ref = Process.monitor(runner)
 
     assert_receive {:task_started, _task, ^runner}
-    send(runner, {:renew_claim, run.claim_token})
+    assert_receive {:DOWN, ^ref, :process, ^runner, :normal}, 1_000
+  end
 
-    assert_receive {:DOWN, ^ref, :process, ^runner, :normal}
+  test "preserves persisted errors when settling a rebuilt stage", %{run: run} do
+    dag_def = definition([["failed"]])
+    {:ok, task} = Flows.create_task(%{name: "failed", run_id: run.id, status: :failed})
+    {:ok, task} = Flows.update_task_error(task, %{"message" => "original failure"})
+    Gust.RuntimeAdapterMock |> expect(:teardown, fn ^dag_def, _runtime_id -> :ok end)
+
+    runner = start_runner(run, dag_def)
+    ref = Process.monitor(runner)
+    assert_receive {:DOWN, ^ref, :process, ^runner, _reason}
+    assert Flows.get_run!(run.id).status == :failed
+    assert Flows.get_task!(task.id).error == task.error
   end
 
   test "pauses after active work finishes when another task is waiting", %{run: run} do

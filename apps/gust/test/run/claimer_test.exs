@@ -69,6 +69,32 @@ defmodule Gust.Run.ClaimerTest do
     end
   end
 
+  test "defers a collided claim and starts other work in the same batch" do
+    dag = dag_fixture(%{name: "claim_collision"})
+    first = run_fixture(%{dag_id: dag.id, status: :starting})
+    second = run_fixture(%{dag_id: dag.id, status: :starting})
+    definition = %Gust.DAG.Definition{name: dag.name}
+    occupied = self()
+
+    Gust.RunClaimMock
+    |> expect(:next_run, fn -> first end)
+    |> expect(:next_run, fn -> second end)
+    |> expect(:next_run, fn -> nil end)
+    |> expect(:defer_start, fn ^first -> :ok end)
+
+    Gust.DAGLoaderMock
+    |> expect(:get_definition, 2, fn _ -> {:ok, definition} end)
+
+    Gust.DAGRunnerSupervisorMock
+    |> expect(:start_child, fn ^first, ^definition -> {:error, {:already_started, occupied}} end)
+    |> expect(:start_child, fn ^second, ^definition -> {:ok, occupied} end)
+
+    PubSub.subscribe_runs_claimed()
+    claimer = start_link_supervised!(Claimer)
+    assert_receive {:runs_claimed, %{node: _node}}, 1_000
+    assert Process.alive?(claimer)
+  end
+
   describe "handle_info/2 when a dispatch event arrives" do
     test "claims enqueued runs" do
       dag = dag_fixture(%{name: "restart_me"})

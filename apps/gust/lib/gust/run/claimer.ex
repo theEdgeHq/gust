@@ -66,7 +66,14 @@ defmodule Gust.Run.Claimer do
   defp maybe_start(run) do
     with {:ok, dag_def} <- Loader.get_definition(run.dag_id),
          true <- Definition.empty_errors?(dag_def) do
-      {:ok, _pid} = RunnerSupervisor.start_child(run, dag_def)
+      case RunnerSupervisor.start_child(run, dag_def) do
+        {:ok, _pid} ->
+          :ok
+
+        {:error, reason} ->
+          Logger.warning("Could not start Gust run", gust_run_id: run.id, reason: inspect(reason))
+          Claim.defer_start(run)
+      end
     else
       false ->
         dag = Flows.get_dag!(run.dag_id)
