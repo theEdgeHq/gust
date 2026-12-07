@@ -1,6 +1,7 @@
 defmodule Gust.Run.Claim.RenewalTest do
   use ExUnit.Case, async: false
 
+  import ExUnit.CaptureLog
   import Gust.ApplicationEnvHelpers
   import Mox
 
@@ -41,23 +42,38 @@ defmodule Gust.Run.Claim.RenewalTest do
     end)
     |> stub(:renew_run, fn _, _, _ -> nil end)
 
-    assert :ok = Renewal.start_link(run, self())
-    assert_receive {:claim_renewed, ^expires_at}, 1_000
-    assert_receive :gust_claim_lost, 1_000
+    log =
+      capture_log([level: :warning], fn ->
+        assert :ok = Renewal.start_link(run, self())
+        assert_receive {:claim_renewed, ^expires_at}, 1_000
+        assert_receive :gust_claim_lost, 1_000
+      end)
+
+    refute log =~ "claim expired after renewal failed"
   end
 
-  test "stops retrying at the last known deadline while PostgreSQL is unavailable", %{run: run} do
-    run = %{run | claim_deadline_ms: System.monotonic_time(:millisecond) + 100}
-    deadline = run.claim_deadline_ms
-
+  test "logs one sanitized warning when database errors exhaust the lease", %{run: run} do
     RunClaimMock
-    |> stub(:renew_run, fn _, _, [deadline: ^deadline] ->
-      raise DBConnection.ConnectionError, message: "database is offline"
+    |> expect(:renew_run, fn _, _, [deadline: _] ->
+      raise DBConnection.ConnectionError, reason: :queue_timeout, message: "pool timeout"
+    end)
+    |> stub(:renew_run, fn _, _, [deadline: _] ->
+      raise Postgrex.Error,
+        postgres: %{code: "42501", message: "private database details"}
     end)
 
-    assert :ok = Renewal.start_link(run, self())
-    assert_receive :gust_claim_lost, 1_000
-    assert System.monotonic_time(:millisecond) >= deadline
+    log =
+      capture_log([level: :warning], fn ->
+        deadline = System.monotonic_time(:millisecond) + 200
+        assert :ok = Renewal.start_link(%{run | claim_deadline_ms: deadline}, self())
+        assert_receive :gust_claim_lost, 1_000
+        assert System.monotonic_time(:millisecond) >= deadline
+      end)
+
+    warning = "Gust run #{run.id} claim expired after renewal failed"
+    assert length(:binary.matches(log, warning)) == 1
+    assert log =~ "PostgreSQL error (insufficient_privilege)"
+    refute log =~ "private database details"
   end
 
   test "reports a superseded claim without retrying it", %{run: run} do

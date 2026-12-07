@@ -19,27 +19,33 @@ defmodule Gust.Run.Claim.Renewal do
     :ok
   end
 
-  defp renew(owner, ref, run, deadline, delay, wait) do
+  defp renew(owner, ref, run, deadline, delay, wait, last_failure \\ nil) do
     receive do
       {:DOWN, ^ref, :process, ^owner, _reason} -> :ok
     after
       max(0, min(wait, deadline - now())) ->
-        renew_before_deadline(owner, ref, run, deadline, delay)
+        renew_before_deadline(owner, ref, run, deadline, delay, last_failure)
     end
   end
 
-  defp renew_before_deadline(owner, ref, run, deadline, delay) do
+  defp renew_before_deadline(owner, ref, run, deadline, delay, last_failure) do
     remaining = deadline - now()
 
     if remaining <= 0 do
+      if last_failure do
+        Logger.warning("Gust run #{run.id} claim expired after renewal failed: #{last_failure}",
+          gust_run_id: run.id
+        )
+      end
+
       send(owner, :gust_claim_lost)
     else
       case renew_claim(run, deadline) do
         nil ->
           send(owner, :gust_claim_lost)
 
-        :retry ->
-          renew(owner, ref, run, deadline, delay, delay)
+        {:retry, failure} ->
+          renew(owner, ref, run, deadline, delay, delay, failure)
 
         renewed ->
           if deadline <= now() do
@@ -61,8 +67,20 @@ defmodule Gust.Run.Claim.Renewal do
         error: inspect(error.__struct__)
       )
 
-      :retry
+      {:retry, failure_reason(error)}
   end
+
+  # Driver messages can contain SQL and database details. Use coded reasons.
+  defp failure_reason(%Postgrex.Error{postgres: %{code: code}})
+       when is_atom(code) and not is_nil(code),
+       do: "PostgreSQL error (#{code})"
+
+  defp failure_reason(%Postgrex.Error{}), do: "PostgreSQL error"
+
+  defp failure_reason(%DBConnection.ConnectionError{reason: :queue_timeout}),
+    do: "database connection pool checkout timed out"
+
+  defp failure_reason(%DBConnection.ConnectionError{}), do: "database connection error"
 
   defp deadline(%{claim_deadline_ms: deadline}) when is_integer(deadline), do: deadline
 
