@@ -113,3 +113,27 @@ Each adapter provides a `parser`, `runtime`, and `task_worker` module for its
 language. See the
 [Writing Python DAGs guide](https://hexdocs.pm/gust_py/writing_python_dags.html)
 for a full example.
+
+## Coordinator leases
+
+Gust uses PostgreSQL time to grant, renew and reclaim run claims. The default
+lease lasts 15 seconds and the default renewal interval is 5 seconds. For a
+production writer with a remote database, 60 seconds gives the pool and database
+more time to recover from transient failures.
+
+```elixir
+config :gust, claim_lease_seconds: 60, reclaim_run_delay: 5_000
+```
+
+Renewal runs alongside the coordinator so a large stage rebuild can keep its
+claim. A successful heartbeat shows the coordinator process is alive and
+PostgreSQL accepted its claim. It does not measure task progress or detect a
+live coordinator stuck permanently inside a callback. Use task progress and
+coordinator health checks for that case.
+
+If PostgreSQL cannot confirm renewal before the last known lease deadline,
+Gust requests a graceful coordinator stop. PostgreSQL rejects new Gust state
+writes from expired or replaced claims, even while a busy coordinator is
+handling the stop. Recovery reuses completed task results and rebuilds the
+remaining stage. External side effects already in flight remain the
+responsibility of the task's destination.

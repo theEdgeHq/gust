@@ -584,7 +584,7 @@ defmodule Gust.Flows do
   @doc "Updates a run only while its worker owns the claim, and returns the committed row."
   def update_claimed_run_status(%Run{id: id, claim_token: token}, status) when is_binary(token) do
     now = DateTime.utc_now() |> DateTime.truncate(:second)
-    query = from run in active_claim(id, token), select: run
+    query = from run in Gust.Run.Claim.Repo.lock_active_claim(id, token), select: run
 
     case Repo.update_all(query, [set: [status: status, updated_at: now]],
            telemetry_options: [gust_claim: {:run_status, status}]
@@ -612,19 +612,19 @@ defmodule Gust.Flows do
   end
 
   defp lock_run_claim?(id, token) do
-    query = from run in active_claim(id, token), select: run.id, lock: "FOR UPDATE"
+    query =
+      from run in Gust.Run.Claim.Repo.lock_active_claim(id, token),
+        select: run.id,
+        lock: "FOR UPDATE"
+
     Repo.one(query) == id
   end
 
   @doc false
   def current_run_claim?(id, token) when is_binary(token) do
-    query = from run in active_claim(id, token), lock: "FOR UPDATE"
-    Repo.exists?(query, telemetry_options: [gust_claim: :task_entry])
-  end
-
-  defp active_claim(id, token) do
-    from run in Run,
-      where: run.id == ^id and run.claim_token == ^token and run.status in [:starting, :running]
+    id
+    |> Gust.Run.Claim.Repo.lock_active_claim(token)
+    |> Repo.exists?(telemetry_options: [gust_claim: :task_entry])
   end
 
   @doc """

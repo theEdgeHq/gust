@@ -24,6 +24,9 @@ defmodule Gust.DAG.Runner.RunOwner do
   end
 
   @spec active_lease?(Run.t()) :: boolean()
+  def active_lease?(%Run{id: id, claim_token: token}) when is_binary(token),
+    do: Gust.Run.Claim.Repo.active_lease?(id)
+
   def active_lease?(%Run{status: status, claim_expires_at: expires_at})
       when status in [:starting, :running] and not is_nil(expires_at) do
     DateTime.after?(expires_at, DateTime.utc_now())

@@ -7,7 +7,7 @@ defmodule Gust.DAG.Runner.DAGWorker do
   alias Gust.DAG.StageCoordinator, as: Coord
   alias Gust.Flows
   alias Gust.PubSub
-  alias Gust.Run.Claim
+  alias Gust.Run.Claim.Renewal
 
   alias __MODULE__, as: State
 
@@ -17,7 +17,6 @@ defmodule Gust.DAG.Runner.DAGWorker do
             current_task_ids: MapSet.new(),
             coord: nil,
             pager: %TaskPager{},
-            reclaim_run_delay: nil,
             runtime_id: nil
 
   @status_map %{
@@ -46,6 +45,7 @@ defmodule Gust.DAG.Runner.DAGWorker do
 
   @impl true
   def init(%State{dag_def: dag_def, run: run} = state) do
+    Renewal.start_link(run, self())
     runtime_id = random_udid()
 
     dag_def =
@@ -53,18 +53,7 @@ defmodule Gust.DAG.Runner.DAGWorker do
       |> runtime_adapter()
       |> then(& &1.setup(dag_def, runtime_id))
 
-    delay = Application.get_env(:gust, :reclaim_run_delay, 5_000)
-    token = run.claim_token
-
-    state = %{
-      state
-      | dag_def: dag_def,
-        reclaim_run_delay: delay,
-        runtime_id: runtime_id
-    }
-
-    Process.send_after(self(), {:renew_claim, token}, delay)
-    {:ok, state, {:continue, :init_stage}}
+    {:ok, %{state | dag_def: dag_def, runtime_id: runtime_id}, {:continue, :init_stage}}
   end
 
   @impl true
@@ -75,7 +64,7 @@ defmodule Gust.DAG.Runner.DAGWorker do
     started = update_run_status!(run, :running)
     PubSub.broadcast_run_started(started.dag_id, started.id)
     PubSub.broadcast_run_status(started.id, started.status)
-    {:noreply, transition_to_stage(state, stage, next_stages)}
+    transition_to_stage(state, stage, next_stages)
   catch
     :gust_claim_lost -> stop_run(state)
   end
@@ -197,25 +186,11 @@ defmodule Gust.DAG.Runner.DAGWorker do
     end
   end
 
-  defp handle_run_message(
-         {:renew_claim, token},
-         %State{
-           run: run,
-           reclaim_run_delay: delay,
-           dag_def: dag_def,
-           runtime_id: runtime_id
-         } = state
-       ) do
-    run = Claim.renew_run(run.id, token)
-
-    if run do
-      Process.send_after(self(), {:renew_claim, token}, delay)
-      {:noreply, %{state | run: run}}
-    else
-      teardown(dag_def, runtime_id)
-      {:stop, :normal, state}
-    end
+  defp handle_run_message({:claim_renewed, expires_at}, state) do
+    {:noreply, put_in(state.run.claim_expires_at, expires_at)}
   end
+
+  defp handle_run_message(:gust_claim_lost, state), do: stop_run(state)
 
   defp handle_run_message(:pause_run, state), do: pause_run(state)
 
@@ -231,7 +206,11 @@ defmodule Gust.DAG.Runner.DAGWorker do
         pager: pager
     }
 
-    process_stage(startable_stage, state)
+    case process_stage(startable_stage, state) do
+      {:continue, state} -> {:noreply, state}
+      {:waiting, state} -> {:noreply, schedule_pause(state)}
+      {:finished, state} -> finish_stage(TaskExecution.aggregate_status(task_ids), state)
+    end
   end
 
   defp restart_admitted_task({:queued, pager}, task, coord, state) do
@@ -262,10 +241,10 @@ defmodule Gust.DAG.Runner.DAGWorker do
   end
 
   defp process_stage(stage, state) do
-    Enum.reduce_while(stage, state, fn entry, state ->
+    Enum.reduce_while(stage, {:continue, state}, fn entry, {:continue, state} ->
       case process_stage_entry(entry, state) do
-        {:continue, state} -> {:cont, state}
-        {:waiting, state} -> {:halt, schedule_pause(state)}
+        {:continue, _state} = result -> {:cont, result}
+        result -> {:halt, result}
       end
     end)
   end
@@ -285,8 +264,13 @@ defmodule Gust.DAG.Runner.DAGWorker do
     end
   end
 
+  defp process_stage_entry({:already_processed, task}, state) do
+    {action, coord} = Coord.apply_task_result(state.coord, task, :already_processed)
+    {action, %{state | coord: coord}}
+  end
+
   defp process_stage_entry({status, task}, state)
-       when status in [:already_processed, :skipped, :upstream_failed] do
+       when status in [:skipped, :upstream_failed] do
     send(self(), {:task_result, nil, task.id, status})
     {:continue, state}
   end
@@ -319,7 +303,7 @@ defmodule Gust.DAG.Runner.DAGWorker do
   defp finish_stage(status, %State{stages: []} = state), do: finish_run(status, state)
 
   defp finish_stage(_status, %State{stages: [stage | next_stages]} = state) do
-    {:noreply, transition_to_stage(state, stage, next_stages)}
+    transition_to_stage(state, stage, next_stages)
   end
 
   defp transition_to_stage(state, stage, next_stages) do
